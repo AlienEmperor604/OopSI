@@ -1,9 +1,11 @@
 <#
 oopSI - AI Cache Cleaner: frees disk space taken by regenerable AI / dev-tool caches on Windows:
-uv (stale tool environments), npm, pnpm, pip, conda, old Temp files, Playwright browsers no project uses.
+uv (stale tool environments), npm, pnpm, pip, conda, old Temp files, Playwright browsers no project uses, and (opt-in,
+only in project folders you add in Settings) build folders in idle projects and finished Claude Code worktrees.
 Models, venvs and conda envs are never deleted; the dry run lists them for you to review.
 
   .\ai-cache-cleaner.ps1                 dry run: show what can be freed, delete nothing
+  .\ai-cache-cleaner.ps1 -ProjectRoots D:\code, D:\games   dry run that scans these project folders (this run only)
   .\ai-cache-cleaner.ps1 -Clean          clean now (skips caches unticked in the app)
   .\ai-cache-cleaner.ps1 -Gui            app window
   .\ai-cache-cleaner.ps1 -Install        install to %USERPROFILE%\.ai-cache-cleaner: app exe + desktop shortcut
@@ -16,9 +18,10 @@ param([switch]$Clean, [switch]$AutoClean, [switch]$Gui, [switch]$Install, [switc
   [switch]$Schedule, [switch]$Unschedule,
   [ValidateSet('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')][string]$Day = 'Sunday',
   [ValidateRange(0, 23)][int]$Hour = 13,
-  [ValidateRange(1, 365)][int]$TempDays)   # default: settings.json, else 7
+  [ValidateRange(1, 365)][int]$TempDays,   # default: settings.json, else 7
+  [string[]]$ProjectRoots)                 # default: settings.json, else none
 
-$Version = '2.0.3'
+$Version = '2.1.0'
 if (-not $HOME) { throw 'HOME is empty; refusing to run.' }
 # ponytail: not under AppData - packaged (MSIX) apps get AppData writes silently redirected to a private copy
 $AppDir = Join-Path $HOME '.ai-cache-cleaner'
@@ -172,29 +175,287 @@ function Get-UvStale([string]$Cache, [string[]]$RunningPaths) {
   Get-Leftovers $arch
 }
 
+# --- Project folders (opt-in): build caches in idle projects, finished Claude Code worktrees. Nothing happens until the
+# user adds project folders. venvs, dist, build and out are never deleted.
+
+# Project folders the user picked, cleaned up: absolute, existing, and never a drive root, the profile folder or a folder
+# above it, AppData, Windows or Program Files / ProgramData (installed apps ship node_modules that must stay).
+function Get-ProjectRoots([object[]]$Roots) {
+  $bad = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:APPDATA, $env:LOCALAPPDATA) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+  $seen = @{}
+  foreach ($r in $Roots) {
+    if ($r -isnot [string] -or $r -notmatch '^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { continue }   # C:\... or \\server\share\...; not relative, not C:foo
+    try { $p = [IO.Path]::GetFullPath($r).TrimEnd('\') } catch { continue }
+    if ($p -eq [IO.Path]::GetPathRoot("$p\").TrimEnd('\') -or -not [IO.Directory]::Exists($p)) { continue }
+    if ($bad | Where-Object { $p -eq $_ -or $p.StartsWith("$_\", 'OrdinalIgnoreCase') }) { continue }
+    $u = "$env:USERPROFILE".TrimEnd('\')
+    if ($u -and ($p -eq $u -or $u.StartsWith("$p\", 'OrdinalIgnoreCase'))) { continue }
+    if (-not $seen[$p]) { $seen[$p] = $true; $p }
+  }
+}
+
+# A folder tools rebuild on their own (or one a previous run renamed for deletion). Unreal's Intermediate and
+# DerivedDataCache count only next to a .uproject.
+function Test-CacheDir([IO.DirectoryInfo]$Dir) {
+  $n = $Dir.Name
+  if ($n -like '*.aicc-del') { $n = $n.Substring(0, $n.Length - 9) }
+  if ($n -in 'node_modules', '.next', '.turbo', '.nuxt', '.svelte-kit', '.parcel-cache', '.angular', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache') { return $true }
+  if ($n -notin 'Intermediate', 'DerivedDataCache') { return $false }
+  try { @($Dir.Parent.GetFiles('*.uproject')).Count -gt 0 } catch { $false }
+}
+
+# Whether any file under $Dir was written or created since $Cut. Caches and .git don't count; links are never entered.
+function Test-Touched([string]$Dir, [datetime]$Cut) {
+  $stack = New-Object Collections.Stack
+  $stack.Push((New-Object IO.DirectoryInfo $Dir))
+  while ($stack.Count) {
+    $d = $stack.Pop()
+    try { $kids = $d.GetFileSystemInfos() } catch { continue }
+    foreach ($c in $kids) {
+      if ($c -is [IO.FileInfo]) { if ($c.LastWriteTime -ge $Cut -or $c.CreationTime -ge $Cut) { return $true } }
+      elseif (-not (Test-Link $c) -and $c.Name -ne '.git' -and -not (Test-CacheDir $c)) { $stack.Push($c) }
+    }
+  }
+  $false
+}
+
+# Idle: no running program names the folder, no file in it changed since $Cut, and (git on PATH) no commit since then.
+function Test-ProjectIdle([string]$Dir, [datetime]$Cut, [string[]]$ProcText, [string]$Git) {
+  foreach ($p in $ProcText) { if ($p.IndexOf($Dir, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $false } }
+  if (Test-Touched $Dir $Cut) { return $false }
+  if ($Git -and (Test-Path -LiteralPath (Join-Path $Dir '.git'))) {
+    $r = Invoke-Git $Git '-C', $Dir, 'log', '-1', '--format=%ct'
+    if ($r.Ok -and "$($r.Out)" -match '^\s*(\d+)' -and [DateTimeOffset]::FromUnixTimeSeconds([int64]$matches[1]).LocalDateTime -ge $Cut) { return $false }
+  }
+  $true
+}
+
+function Test-ProjectDir([string]$Dir) {
+  foreach ($m in 'package.json', 'pyproject.toml', 'requirements.txt') { if ([IO.File]::Exists("$Dir\$m")) { return $true } }
+  if ([IO.File]::Exists("$Dir\.git") -or [IO.Directory]::Exists("$Dir\.git")) { return $true }
+  try { @([IO.Directory]::GetFiles($Dir, '*.uproject')).Count -gt 0 } catch { $false }
+}
+
+# Outermost projects under $Root, up to $Depth folders down. A monorepo's apps belong to the monorepo. Hidden (dot)
+# folders, node_modules, caches and links are never entered.
+function Find-Projects([string]$Root, [int]$Depth = 4) {
+  $queue = New-Object Collections.Queue
+  $queue.Enqueue(@((New-Object IO.DirectoryInfo $Root), 0))
+  while ($queue.Count) {
+    $d, $n = $queue.Dequeue()
+    if (Test-ProjectDir $d.FullName) { $d.FullName; continue }
+    if ($n -ge $Depth) { continue }
+    try { $kids = $d.GetDirectories() } catch { continue }
+    foreach ($c in $kids) { if (-not (Test-Link $c) -and -not $c.Name.StartsWith('.') -and -not (Test-CacheDir $c) -and $c.Name -notlike '*.aicc-del') { $queue.Enqueue(@($c, ($n + 1))) } }
+  }
+}
+
+# Walks a project without entering links and yields @{ Kind; Path }: 'cache' (deletable, not looked inside),
+# 'venv' (a folder with pyvenv.cfg: review only, not looked inside) and 'link' (a link outside any cache).
+# .git and .claude (Claude Code worktrees have their own target) are skipped.
+function Find-ProjectCaches([string]$Dir) {
+  $stack = New-Object Collections.Stack
+  $stack.Push((New-Object IO.DirectoryInfo $Dir))
+  while ($stack.Count) {
+    $d = $stack.Pop()
+    try { $kids = $d.GetFileSystemInfos() } catch { continue }
+    foreach ($c in $kids) {
+      if (Test-Link $c) { [pscustomobject]@{ Kind = 'link'; Path = $c.FullName }; continue }
+      if ($c -isnot [IO.DirectoryInfo]) { continue }
+      if (Test-CacheDir $c) { [pscustomobject]@{ Kind = 'cache'; Path = $c.FullName }; continue }
+      if ($c.Name -in '.git', '.claude') { continue }
+      if ([IO.File]::Exists((Join-Path $c.FullName 'pyvenv.cfg'))) { [pscustomobject]@{ Kind = 'venv'; Path = $c.FullName }; continue }
+      $stack.Push($c)
+    }
+  }
+}
+
+# Roots that sit inside another root are scanned with it, so every project is seen once, from its outermost folder.
+function Get-OuterRoots([string[]]$Roots) {
+  $Roots | Where-Object { $r = $_; -not ($Roots | Where-Object { $r.StartsWith("$_\", 'OrdinalIgnoreCase') }) }
+}
+
+# Build caches in idle projects (strings: deletable) plus venvs in them (objects with a Reason: review only, never deleted).
+function Get-ProjectStale([string[]]$Roots, [int]$Days, [string[]]$ProcText, [string]$Git) {
+  $cut = (Get-Date).AddDays(-$Days); $seen = @{}
+  foreach ($root in Get-OuterRoots $Roots) {
+    foreach ($p in Find-Projects $root) {
+      if ($seen[$p]) { continue }
+      $seen[$p] = $true
+      if (-not (Test-ProjectIdle $p $cut $ProcText $Git)) { continue }
+      foreach ($c in Find-ProjectCaches $p) {
+        if ($c.Kind -eq 'cache') { $c.Path }
+        elseif ($c.Kind -eq 'venv') { [pscustomobject]@{ Path = $c.Path; Reason = 'venv: never deleted, review by hand' } }
+      }
+    }
+  }
+}
+
+# git on PATH, by absolute path and never from a Temp folder.
+function Get-GitPath {
+  $g = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+  if ($g -and [IO.Path]::IsPathRooted($g) -and -not $g.StartsWith("$env:TEMP\", 'OrdinalIgnoreCase') -and $g -notlike '*\Temp\*') { $g }
+}
+
+# Runs git and returns @{ Ok; Out }. git writes UTF-8 (project paths can hold non-ASCII), and a repo's config can't start
+# a file-system monitor program or colour the output.
+function Invoke-Git([string]$Git, [string[]]$GitArgs) {
+  $enc = $null
+  try { $enc = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}
+  try {
+    $out = @(& $Git -c core.fsmonitor=false -c core.quotepath=false -c color.ui=false @GitArgs 2>$null)
+    [pscustomobject]@{ Ok = $LASTEXITCODE -eq 0; Out = $out }
+  } finally { if ($enc) { try { [Console]::OutputEncoding = $enc } catch {} } }
+}
+
+# A path with 8.3 short names (C:\Users\ABCDEF~1\...) spelled out, so it compares equal to the long form git prints.
+function Get-LongPath([string]$Path) {
+  if ($Path -notlike '*~*') { return $Path }
+  try {
+    $d = New-Object IO.DirectoryInfo $Path; $names = New-Object Collections.Generic.List[string]
+    while ($d.Parent) { $names.Insert(0, @($d.Parent.GetFileSystemInfos($d.Name))[0].Name); $d = $d.Parent }
+    Join-Path $d.FullName ($names -join '\')
+  } catch { $Path }
+}
+
+# Ignored files in a worktree that could exist nowhere else: anything but caches and .claude/settings.local.json.
+# Returns their relative paths, or '?' when git can't tell.
+function Get-WorktreeIgnored([string]$Path, [string]$Git) {
+  $Path = [IO.Path]::GetFullPath($Path).TrimEnd('\')   # the same spelling .NET gives the files below (an 8.3 %TEMP% gets spelled out)
+  $r = Invoke-Git $Git '-C', $Path, 'status', '--porcelain', '--ignored'
+  if (-not $r.Ok) { return '?' }
+  foreach ($l in $r.Out) {
+    if ($l -notlike '!! *') { continue }
+    $rel = $l.Substring(3).Trim('"').TrimEnd('/')
+    if ($rel -eq '.claude/settings.local.json') { continue }
+    $full = $Path; $inCache = $false
+    foreach ($seg in $rel -split '/') {
+      $full = Join-Path $full $seg
+      if ([IO.Directory]::Exists($full) -and (Test-CacheDir (New-Object IO.DirectoryInfo $full))) { $inCache = $true; break }
+    }
+    if ($inCache) { continue }
+    # A collapsed ignored folder (".claude/") is fine if all it holds is caches and .claude/settings.local.json.
+    $clean = [IO.Directory]::Exists($full)
+    if ($clean) {
+      $stack = New-Object Collections.Stack; $stack.Push((New-Object IO.DirectoryInfo $full))
+      while ($clean -and $stack.Count) {
+        try { $kids = $stack.Pop().GetFileSystemInfos() } catch { $clean = $false; break }
+        foreach ($c in $kids) {
+          if (Test-Link $c) { $clean = $false; break }
+          if ($c -is [IO.DirectoryInfo]) { if (-not (Test-CacheDir $c)) { $stack.Push($c) } }
+          elseif ($c.FullName -ne (Join-Path $Path '.claude\settings.local.json')) { $clean = $false; break }
+        }
+      }
+    }
+    if (-not $clean) { $rel }
+  }
+}
+
+# Why a Claude Code worktree must stay, or '' when it is finished: registered with its repo and not locked, nothing
+# uncommitted or untracked, no ignored files beyond caches, HEAD on a remote branch, and no links outside caches.
+function Get-WorktreeBlock([string]$Path, [string]$Git) {
+  if (-not $Git) { return 'git was not found, so it cannot be checked' }
+  $Path = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+  if (-not [IO.File]::Exists("$Path\.git")) { return 'not a registered worktree (no .git file): orphaned or a separate clone' }
+  $parent = Split-Path (Split-Path (Split-Path $Path))   # <repo>\.claude\worktrees\<name>
+  $r = Invoke-Git $Git '-C', $parent, 'worktree', 'list', '--porcelain'
+  if (-not $r.Ok) { return 'git cannot read its parent repo' }
+  $me = $null; $cur = $null; $want = Get-LongPath $Path
+  foreach ($l in $r.Out) {
+    if ($l -like 'worktree *') {
+      $cur = @{}
+      try { if ((Get-LongPath ([IO.Path]::GetFullPath(($l.Substring(9) -replace '/', '\')).TrimEnd('\'))) -eq $want) { $me = $cur } } catch {}
+    } elseif ($cur -and $l -match '^(locked|prunable)\b') { $cur[$matches[1]] = $true }
+  }
+  if (-not $me) { return 'not registered with git (orphaned worktree)' }
+  if ($me.locked) { return 'locked in git' }
+  if ($me.prunable) { return 'git marks it prunable (orphaned worktree)' }
+  $r = Invoke-Git $Git '-C', $Path, 'status', '--porcelain', '--untracked-files=all'
+  if (-not $r.Ok) { return 'git cannot read its status' }
+  if (@($r.Out | Where-Object { $_ }).Count) { return 'uncommitted or untracked changes' }
+  $extra = @(Get-WorktreeIgnored $Path $Git)
+  if ($extra -contains '?') { return 'git cannot list its ignored files' }
+  if ($extra) { return 'ignored files that may exist nowhere else: ' + (@($extra | Select-Object -First 3) -join ', ') + $(if ($extra.Count -gt 3) { ', ...' }) }
+  $r = Invoke-Git $Git '-C', $Path, 'branch', '-r', '--contains', 'HEAD'
+  if (-not $r.Ok -or -not @($r.Out | Where-Object { "$_".Trim() }).Count) { return 'commits not on any remote branch (unpushed)' }
+  if (@(Find-ProjectCaches $Path | Where-Object Kind -eq 'link').Count) { return 'holds links (junctions or symlinks) outside cache folders' }
+  ''
+}
+
+# <root>\**\.claude\worktrees\* folders, with the .claude folder up to $Depth + 1 levels down. Links are never entered.
+function Find-Worktrees([string]$Root, [int]$Depth = 4) {
+  $queue = New-Object Collections.Queue
+  $queue.Enqueue(@((New-Object IO.DirectoryInfo $Root), 0))
+  while ($queue.Count) {
+    $d, $n = $queue.Dequeue()
+    try { $kids = $d.GetDirectories() } catch { continue }
+    foreach ($c in $kids) {
+      if (Test-Link $c) { continue }
+      if ($c.Name -eq '.claude') {
+        $w = New-Object IO.DirectoryInfo (Join-Path $c.FullName 'worktrees')
+        if ($w.Exists -and -not (Test-Link $w)) {
+          try { $w.GetDirectories() | Where-Object { -not (Test-Link $_) -and $_.Name -notlike '*.aicc-del' } | ForEach-Object FullName } catch {}
+        }
+      } elseif ($n -lt $Depth -and -not $c.Name.StartsWith('.') -and -not (Test-CacheDir $c) -and $c.Name -notlike '*.aicc-del') { $queue.Enqueue(@($c, ($n + 1))) }
+    }
+  }
+}
+
+# Idle Claude Code worktrees: finished ones as strings (removable), the rest as objects with the Reason they stay.
+function Get-WorktreeStale([string[]]$Roots, [int]$Days, [string[]]$ProcText, [string]$Git) {
+  $cut = (Get-Date).AddDays(-$Days); $seen = @{}
+  foreach ($root in Get-OuterRoots $Roots) {
+    foreach ($wt in Find-Worktrees $root) {
+      if ($seen[$wt]) { continue }
+      $seen[$wt] = $true
+      if (-not (Test-ProjectIdle $wt $cut $ProcText $Git)) { continue }
+      $why = Get-WorktreeBlock $wt $Git
+      if ($why) { [pscustomobject]@{ Path = $wt; Reason = $why } } else { $wt }
+    }
+  }
+}
+
+# Removes a finished worktree: checks it again, deletes its caches junction-safely, makes sure git would now delete
+# nothing but .claude/settings.local.json, then `git worktree remove` (never --force). Returns whether it is gone.
+function Remove-Worktree([string]$Path, [string]$Git) {
+  $Path = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+  if (Get-WorktreeBlock $Path $Git) { return $false }
+  foreach ($c in @(Find-ProjectCaches $Path | Where-Object Kind -eq 'cache')) { if (-not (Remove-Safely $c.Path)) { return $false } }
+  $r = Invoke-Git $Git '-C', $Path, 'status', '--porcelain', '--ignored', '--untracked-files=all'
+  if (-not $r.Ok -or @($r.Out | Where-Object { $_ -and $_ -ne '!! .claude/settings.local.json' }).Count) { return $false }
+  $r = Invoke-Git $Git '-C', (Split-Path (Split-Path (Split-Path $Path))), 'worktree', 'remove', $Path
+  $r.Ok -and -not (Test-Path -LiteralPath $Path)
+}
+
 # Command lines that mean a tool is installing right now; its cache is left alone while one runs.
 function Get-BusyPatterns {
-  @{
+  $p = @{
     npm        = 'npm-cli\.js"?\s+(install|i|ci|add|update|uninstall|rebuild)\b'
     pnpm       = 'pnpm(\.cjs|\.mjs|\.exe|\.cmd)?"?\s+(install|i|add|update|up|remove|rm|store|dlx)\b'
     pip        = '\bpip(3(\.\d+)?)?(\.exe)?"?\s+(install|download|wheel)\b|-m\s+pip\s+(install|download|wheel)\b'
     conda      = '\b(conda|mamba)(\.exe|\.bat)?"?\s+(install|create|update|upgrade|remove|env)\b'
     playwright = 'playwright(\.cmd)?"?\s+install'
   }
+  $p.projects = ($p.npm, $p.pnpm, $p.pip) -join '|'   # an install may be filling a project's node_modules or venv
+  $p
 }
 
-# settings.json: { "skip": [target keys], "tempDays": 7 }. Unknown keys and out-of-range values are ignored.
+# settings.json: { "skip": [target keys], "tempDays": 7, "projectRoots": [folders], "projectDays": 30 }.
+# Unknown keys, out-of-range values and unusable folders are ignored.
 function Get-Settings([string]$Path) {
-  $s = @{ skip = @(); tempDays = 7 }
+  $s = @{ skip = @(); tempDays = 7; projectRoots = @(); projectDays = 30 }
   try { $j = [IO.File]::ReadAllText($Path) | ConvertFrom-Json } catch { return $s }
-  $s.skip = @($j.skip | Where-Object { $_ -is [string] -and $_ -in 'uv', 'npm', 'pnpm', 'pip', 'conda', 'temp', 'playwright' } | ForEach-Object { $_.ToLower() } | Select-Object -Unique)
+  $s.skip = @($j.skip | Where-Object { $_ -is [string] -and $_ -in 'uv', 'npm', 'pnpm', 'pip', 'conda', 'temp', 'playwright', 'projects', 'worktrees' } | ForEach-Object { $_.ToLower() } | Select-Object -Unique)
   if ($j.tempDays -is [int] -and $j.tempDays -ge 1 -and $j.tempDays -le 365) { $s.tempDays = $j.tempDays }
+  $s.projectRoots = @(Get-ProjectRoots @($j.projectRoots))
+  if ($j.projectDays -is [int] -and $j.projectDays -ge 7 -and $j.projectDays -le 365) { $s.projectDays = $j.projectDays }
   $s
 }
 
 function Save-Settings([string]$Path, $Settings) {
   [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
-  [IO.File]::WriteAllText($Path, (@{ skip = @($Settings.skip); tempDays = [int]$Settings.tempDays } | ConvertTo-Json))
+  [IO.File]::WriteAllText($Path, (@{ skip = @($Settings.skip); tempDays = [int]$Settings.tempDays; projectRoots = @($Settings.projectRoots | Where-Object { $_ })
+        projectDays = $(if ($Settings.projectDays) { [int]$Settings.projectDays } else { 30 }) } | ConvertTo-Json))
 }
 
 # clean.log: 'yyyy-MM-dd HH:mm  freed X.XX GB  items N  manual|auto' (invariant culture). v1 lines only had 'freed X GB'.
@@ -216,7 +477,9 @@ function Read-Log([string]$Path) {
 }
 
 # Scans every target and, with $Clean, cleans the ones not in $Skip. $Report receives progress events for the app window.
-function Invoke-Cleaner([bool]$Clean, [int]$TempDays, [string[]]$Skip, [string]$LogPath, [string]$Mode = 'manual', [scriptblock]$Report = {}) {
+# A target's Paths yields strings (deleted by Clean) and objects with Path and Reason (listed for review, never deleted).
+function Invoke-Cleaner([bool]$Clean, [int]$TempDays, [string[]]$Skip, [string]$LogPath, [string]$Mode = 'manual', [scriptblock]$Report = {},
+  [string[]]$ProjectRoots = @(), [int]$ProjectDays = 30) {
   # Every target path is built from these; an empty one would turn "$env:LOCALAPPDATA\npm-cache" into a path off the drive root.
   foreach ($v in 'SystemRoot', 'LOCALAPPDATA', 'USERPROFILE', 'TEMP') {
     if (-not [IO.Path]::IsPathRooted([Environment]::GetEnvironmentVariable($v))) { throw "$v is not set; refusing to run." }
@@ -236,6 +499,10 @@ function Invoke-Cleaner([bool]$Clean, [int]$TempDays, [string[]]$Skip, [string]$
     # ponytail: only package dirs under the profile; a machine-wide install's pkgs needs admin, so conda can't clean it as you
     $condaPkgs = @("$U\.conda\pkgs"; if ($conda) { Join-Path (Split-Path (Split-Path $conda)) 'pkgs' }) |
       Where-Object { $_.StartsWith("$U\", 'OrdinalIgnoreCase') } | Select-Object -Unique
+    $proj = @(Get-ProjectRoots $ProjectRoots)
+    if ($ProjectDays -lt 7 -or $ProjectDays -gt 365) { $ProjectDays = 30 }
+    $git = Get-GitPath
+    $none = $(if (-not $proj) { 'add project folders in Settings' })
     $targets = @(
       @{ Key = 'uv'; Name = 'uv: stale tool environments'; Paths = { Get-UvStale "$L\uv\cache" $running } }
       @{ Key = 'npm'; Name = 'npm package cache'; Paths = { "$L\npm-cache\_cacache" }; Exe = 'npm'; Args = 'cache', 'clean', '--force' }
@@ -245,26 +512,35 @@ function Invoke-Cleaner([bool]$Clean, [int]$TempDays, [string[]]$Skip, [string]$
         Paths = { foreach ($d in $condaPkgs) { Get-ChildItem -LiteralPath $d -File -Force -ErrorAction SilentlyContinue | Where-Object Name -match '\.(conda|tar\.bz2)$' | ForEach-Object FullName; "$d\cache" } } }
       @{ Key = 'temp'; Name = "Temp files untouched $TempDays+ days"; Paths = { Get-OldItems $env:TEMP $TempDays | Select-Object -Unique } }
       @{ Key = 'playwright'; Name = 'Playwright browsers no project uses'; Paths = { Get-PlaywrightStale "$L\ms-playwright" } }
+      @{ Key = 'projects'; Name = 'Build folders in inactive projects' + $(if ($none) { ": $none" }); Note = $none
+        Paths = { Get-ProjectStale $proj $ProjectDays $procText $git } }
+      @{ Key = 'worktrees'; Name = 'Finished Claude Code worktrees' + $(if ($none) { ": $none" }); Note = $none
+        Paths = { Get-WorktreeStale $proj $ProjectDays $procText $git }; Remove = { param($p) Remove-Worktree $p $git } }
     )
     $n = $targets.Count; $total = [int64]0; $count = 0
     & $Report @{ Targets = @($targets | ForEach-Object { @{ Key = $_.Key; Name = $_.Name } }) }
-    # One process snapshot: exe paths for uv's in-use check, command lines for the busy guards.
+    # One process snapshot: exe paths for uv's in-use check, command lines for the busy guards, both for project folders.
     $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
     $running = @($procs | ForEach-Object ExecutablePath | Where-Object { $_ })
     $cmdLines = @($procs | ForEach-Object CommandLine | Where-Object { $_ })
+    $procText = @($running + $cmdLines)
     $busy = Get-BusyPatterns
     for ($i = 0; $i -lt $n; $i++) {
       $t = $targets[$i]; $isTool = $t.ContainsKey('Exe')
       & $Report @{ I = $i; Status = 'Scanning'; P = $i / $n }
-      $paths = @(& $t.Paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
+      $found = @(& $t.Paths)
+      $paths = @($found | Where-Object { $_ -is [string] -and $_ -and (Test-Path -LiteralPath $_) })
+      $review = @($found | Where-Object { $_ -and $_ -isnot [string] -and $_.Reason })
+      foreach ($r in $review) { Add-Member -InputObject $r -NotePropertyName Bytes -NotePropertyValue (Get-Size $r.Path) -Force }
       $sizes = New-Object 'Collections.Generic.List[int64]'
       foreach ($p in $paths) {
         $sizes.Add((Get-Size $p))
         if ($sizes.Count % 10 -eq 0) { & $Report @{ P = ($i + 0.5 * $sizes.Count / $paths.Count) / $n } }
       }
       $before = [int64]($sizes | Measure-Object -Sum).Sum
-      $freed = [int64]0; $note = ''
-      $status = if ($before) { 'Found' } else { 'Nothing found' }
+      $freed = [int64]0; $note = [string]$t.Note
+      if ($review) { $note = '{0} left for you to review (never deleted)' -f $review.Count }
+      $status = if ($before) { 'Found' } elseif ($review) { 'Review only' } else { 'Nothing found' }
       if ($Clean -and $before) {
         if ($Skip -contains $t.Key) { $status = 'Skipped'; $note = 'unticked in the app' }
         elseif ($busy[$t.Key] -and @($cmdLines -match $busy[$t.Key]).Count) { $status = 'In use'; $note = "$($t.Key) is installing something right now" }
@@ -281,21 +557,25 @@ function Invoke-Cleaner([bool]$Clean, [int]$TempDays, [string[]]$Skip, [string]$
           & $Report @{ I = $i; Status = 'Cleaning'; P = ($i + 0.5) / $n }
           $gone = 0
           for ($k = 0; $k -lt $paths.Count; $k++) {
-            $ok = Remove-Safely $paths[$k]
+            $ok = if ($t.Remove) { [bool](& $t.Remove $paths[$k]) } else { Remove-Safely $paths[$k] }
             if ($ok) { $freed += $sizes[$k]; $gone++ }
-            & $Report @{ Log = '{0}  {1,8}  {2}' -f $(if ($ok) { 'removed' } else { 'in use ' }), (Format-Size $sizes[$k]), $paths[$k]
+            & $Report @{ Log = '{0}  {1,8}  {2}' -f $(if ($ok) { 'removed' } elseif ($t.Remove) { 'kept   ' } else { 'in use ' }), (Format-Size $sizes[$k]), $paths[$k]
               P = ($i + 0.5 + 0.5 * ($k + 1) / $paths.Count) / $n }
           }
           $count += $gone
           $status = if ($gone) { 'Cleaned' } else { 'In use' }
-          if ($gone -lt $paths.Count) { $note = '{0} of {1} items in use; tried again next run' -f ($paths.Count - $gone), $paths.Count }
+          if ($gone -lt $paths.Count) {
+            $note = if ($t.Remove) { '{0} of {1} items left in place (in use, or git refused); tried again next run' -f ($paths.Count - $gone), $paths.Count }
+            else { '{0} of {1} items in use; tried again next run' -f ($paths.Count - $gone), $paths.Count }
+          }
         }
       }
       $total += $freed
       $row = [pscustomobject]@{ Key = $t.Key; Target = $t.Name; Status = $status; Items = $(if ($isTool) { '-' } else { $paths.Count })
         SizeGB = [math]::Round($before / 1GB, 2); FreedGB = [math]::Round($freed / 1GB, 2); Bytes = $before; FreedBytes = $freed; Note = $note
         Command = $(if ($isTool) { "$($t.Key) $($t.Args -join ' ')" })
-        Details = @(@(for ($k = 0; $k -lt $paths.Count; $k++) { [pscustomobject]@{ Path = $paths[$k]; Bytes = $sizes[$k] } }) | Sort-Object Bytes -Descending) }
+        Details = @(@(for ($k = 0; $k -lt $paths.Count; $k++) { [pscustomobject]@{ Path = $paths[$k]; Bytes = $sizes[$k] } }) | Sort-Object Bytes -Descending)
+        Review = @($review | Sort-Object Bytes -Descending) }
       & $Report @{ I = $i; Row = $row; P = ($i + 1) / $n }
       $row
     }
@@ -413,6 +693,87 @@ if ($Test) {
       @('playwright', 'node playwright.cmd install chromium', $true), @('playwright', 'npx playwright test', $false)) |
       ForEach-Object { & $check "busy guard $($_[0]): $($_[1])" (($_[1] -match $bp[$_[0]]) -eq $_[2]) }
 
+    # Project folders: caches in idle projects go, junction targets and real output stay, venvs are only listed.
+    $pr = "$t\projects"
+    & $file "$pr\old\package.json" 40; & $file "$pr\old\packages\ui\index.js" 40
+    & $file "$pr\old\node_modules\left-pad\index.js" 40; & $file "$pr\old\node_modules\fresh.js" 0   # a cache write isn't activity
+    [void][IO.Directory]::CreateDirectory("$pr\old\node_modules\@acme")
+    New-Item -ItemType Junction -Path "$pr\old\node_modules\@acme\ui" -Target "$pr\old\packages\ui" | Out-Null
+    & $file "$pr\old\node_modules\.bin\tool.cmd" 40; (Get-Item -LiteralPath "$pr\old\node_modules\.bin\tool.cmd").IsReadOnly = $true
+    (Get-Item -LiteralPath "$pr\old\node_modules\.bin").Attributes = 'Directory, ReadOnly'
+    & $file "$pr\old\.next\cache\x" 40; & $file "$pr\old\src\__pycache__\m.pyc" 40; & $file "$pr\old\apps\web\package.json" 40; & $file "$pr\old\apps\web\.turbo\x" 40
+    & $file "$pr\old\.venv\pyvenv.cfg" 40; & $file "$pr\old\.venv\Lib\site-packages\__pycache__\x.pyc" 40
+    foreach ($o in 'dist', 'build', 'out') { & $file "$pr\old\$o\a.js" 40 }
+    & $file "$pr\old\Intermediate\x" 40                                                              # no .uproject next to it
+    & $file "$pr\game\Game.uproject" 40; & $file "$pr\game\Intermediate\x" 40; & $file "$pr\game\DerivedDataCache\x" 40; & $file "$pr\game\Source\Intermediate\y" 40
+    & $file "$pr\new\package.json" 40; & $file "$pr\new\src\app.js" 0; & $file "$pr\new\node_modules\x\i.js" 40
+    & $file "$pr\mono\package.json" 40; & $file "$pr\mono\apps\web\package.json" 40; & $file "$pr\mono\apps\web\src\page.tsx" 0; & $file "$pr\mono\apps\api\package.json" 40
+    & $file "$pr\mono\apps\api\node_modules\x\i.js" 40                                                # nested app of an active monorepo
+    $got = @(Get-ProjectStale @($pr) 30 @() (Get-GitPath))
+    & $expect 'projects' @($got | Where-Object { $_ -is [string] }) 'node_modules', '.next', '__pycache__', '.turbo', 'Intermediate', 'DerivedDataCache'
+    & $expect 'projects review' @($got | Where-Object { $_ -isnot [string] } | ForEach-Object Path) '.venv'
+    & $check 'a project a running program names is left alone' (-not (Test-ProjectIdle "$pr\old" (Get-Date).AddDays(-30) @("node `"$pr\old\server.js`"") $null))
+    foreach ($p in @($got | Where-Object { $_ -is [string] })) { & $check "project cache removed: $p" (Remove-Safely $p) }
+    & $check 'source behind a node_modules junction survives' (-not (Test-Path -LiteralPath "$pr\old\node_modules") -and (Test-Path -LiteralPath "$pr\old\packages\ui\index.js"))
+    & $check '.venv is never deleted' ((Test-Path -LiteralPath "$pr\old\.venv\pyvenv.cfg") -and (Test-Path -LiteralPath "$pr\old\.venv\Lib\site-packages\__pycache__\x.pyc"))
+    & $check 'dist, build and out are never deleted' (@('dist', 'build', 'out' | Where-Object { Test-Path -LiteralPath "$pr\old\$_\a.js" }).Count -eq 3)
+    & $check 'Intermediate goes only next to a .uproject' (-not (Test-Path -LiteralPath "$pr\game\Intermediate") -and (Test-Path -LiteralPath "$pr\old\Intermediate\x") -and (Test-Path -LiteralPath "$pr\game\Source\Intermediate\y"))
+    & $check 'recent projects are left alone' ((Test-Path -LiteralPath "$pr\new\node_modules\x\i.js") -and (Test-Path -LiteralPath "$pr\mono\apps\api\node_modules\x\i.js"))
+
+    # Project folder settings: only usable folders, days 7-365.
+    & $expect 'project roots that are never allowed' (Get-ProjectRoots @('C:\', "$env:SystemDrive\", 'relative\dir', 'C:rel', "$t\nope", $env:SystemRoot, "$env:ProgramFiles\x",
+        $env:LOCALAPPDATA, $env:APPDATA, $env:USERPROFILE, (Split-Path $env:USERPROFILE), 42)) @()
+    $saved = $env:LOCALAPPDATA, $env:APPDATA
+    try {
+      $env:LOCALAPPDATA = $env:APPDATA = "$t\no appdata"   # the test folder sits under the real %LOCALAPPDATA%\Temp
+      $prFull = [IO.Path]::GetFullPath($pr)   # .NET spells out an 8.3 %TEMP% (C:\Users\ABCDEF~1) here
+      $kept = @(Get-ProjectRoots @($pr, "$pr\", "$t\projects\..\projects")) -join '|'
+      & $check "project roots keep a real folder once (got '$kept')" ($kept -eq $prFull)
+      $sp = "$t\settings.json"
+      [IO.File]::WriteAllText($sp, '{"skip":["projects","worktrees","x"],"projectRoots":["C:\\","rel",' + (ConvertTo-Json $pr) + '],"projectDays":3}'); $s = Get-Settings $sp
+      & $check 'settings: project keys, roots and out-of-range days' (((@($s.skip) | Sort-Object) -join ',') -eq 'projects,worktrees' -and (@($s.projectRoots) -join '|') -eq $prFull -and $s.projectDays -eq 30)
+      foreach ($d in @(@(6, 30), @(7, 7), @(365, 365), @(366, 30), @('"60"', 30))) {
+        [IO.File]::WriteAllText($sp, "{`"projectDays`":$($d[0])}")
+        & $check "settings: projectDays $($d[0])" ((Get-Settings $sp).projectDays -eq $d[1])
+      }
+      Save-Settings $sp @{ skip = @(); tempDays = 7; projectRoots = @($pr); projectDays = 60 }; $s = Get-Settings $sp
+      & $check 'project settings round-trip' ((@($s.projectRoots) -join '|') -eq $prFull -and $s.projectDays -eq 60)
+      Save-Settings $sp @{ skip = @('pip'); tempDays = 14 }; $s = Get-Settings $sp
+      & $check 'settings without project keys get defaults' ($s.projectRoots.Count -eq 0 -and $s.projectDays -eq 30)
+    } finally { $env:LOCALAPPDATA, $env:APPDATA = $saved }
+
+    # Claude Code worktrees, against a real repo with a bare "remote": only a clean, pushed one with nothing unique goes.
+    $g = Get-GitPath
+    if (-not $g) { Write-Host 'note: git is not on PATH, so the worktree self-tests were skipped' }
+    else {
+      $repo = "$t\wt\repo"; $wts = "$repo\.claude\worktrees"
+      $git = { param([string[]]$a) & $check "git $($a -join ' ')" (Invoke-Git $g (@('-c', 'user.name=oopsi-test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
+              '-c', "core.hooksPath=$t\no hooks") + $a)).Ok }
+      & $file "$repo\.gitignore" 0 "node_modules/`n.env.local`n.claude/settings.local.json`n.claude/worktrees/`n"
+      & $file "$repo\src\keep.txt"
+      & $git 'init', '-q', $repo; & $git '-C', $repo, 'add', '-A'; & $git '-C', $repo, 'commit', '-q', '-m', 'init'; & $git '-C', $repo, 'branch', '-M', 'main'
+      & $git 'clone', '-q', '--bare', $repo, "$t\wt\remote.git"; & $git '-C', $repo, 'remote', 'add', 'origin', "$t\wt\remote.git"; & $git '-C', $repo, 'fetch', '-q', 'origin'
+      foreach ($w in 'clean', 'unpushed', 'untracked', 'envlocal', 'locked') { & $git '-C', $repo, 'worktree', 'add', '-q', '-b', "wt-$w", "$wts\$w", 'main' }
+      & $file "$wts\clean\node_modules\x\i.js"; & $file "$wts\clean\.claude\settings.local.json"
+      [void][IO.Directory]::CreateDirectory("$wts\clean\node_modules\@acme")
+      New-Item -ItemType Junction -Path "$wts\clean\node_modules\@acme\src" -Target "$repo\src" | Out-Null
+      & $file "$wts\unpushed\feature.txt"; & $git '-C', "$wts\unpushed", 'add', '-A'; & $git '-C', "$wts\unpushed", 'commit', '-q', '-m', 'feature'
+      & $file "$wts\untracked\new.txt"
+      & $file "$wts\envlocal\.env.local" 0 'SECRET=1'
+      & $git '-C', $repo, 'worktree', 'lock', "$wts\locked"
+      & $file "$wts\orphan\.git" 0 'gitdir: C:/gone/repo/.git/worktrees/orphan'; & $file "$wts\orphan\notes.md"
+      $got = @(Get-WorktreeStale @("$t\wt") -1 @() $g)   # the cut-off a day ahead: everything just made counts as idle
+      & $expect 'worktrees' @($got | Where-Object { $_ -is [string] }) 'clean'
+      $why = @{}; $got | Where-Object { $_ -isnot [string] } | ForEach-Object { $why[[IO.Path]::GetFileName($_.Path)] = $_.Reason }
+      & $check "worktree reasons: $(($why.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join '; ')" ($why.Count -eq 5 -and $why.unpushed -like '*unpushed*' -and
+        $why.untracked -like 'uncommitted*' -and $why.envlocal -like 'ignored files*.env.local*' -and $why.locked -like 'locked*' -and $why.orphan -like 'not registered*')
+      & $check 'a finished worktree is removed through git' ((Remove-Worktree "$wts\clean" $g) -and -not (Test-Path -LiteralPath "$wts\clean"))
+      & $check 'source behind a junction in a worktree survives' (Test-Path -LiteralPath "$repo\src\keep.txt")
+      & $check 'kept worktrees are untouched' ((Test-Path -LiteralPath "$wts\envlocal\.env.local") -and (Test-Path -LiteralPath "$wts\orphan\notes.md") -and
+        (Test-Path -LiteralPath "$wts\untracked\new.txt") -and (Test-Path -LiteralPath "$wts\unpushed\feature.txt"))
+      & $check 'a kept worktree is never removed' (-not (Remove-Worktree "$wts\envlocal" $g) -and (Test-Path -LiteralPath "$wts\envlocal\.env.local"))
+    }
+
     # Settings and log
     $sp = "$t\settings.json"
     [IO.File]::WriteAllText($sp, '{"skip":["npm","rm -rf","temp"],"tempDays":500,"extra":1}'); $s = Get-Settings $sp
@@ -503,13 +864,13 @@ if ($Unschedule) { Remove-Schedule; 'Weekly auto-clean off.'; return }
 
 if ($AutoClean) {
   $s = Get-Settings $SettingsPath
-  try { Invoke-Cleaner $true $s.tempDays $s.skip $LogPath 'auto' | Out-Null }
+  try { Invoke-Cleaner $true $s.tempDays $s.skip $LogPath 'auto' {} $s.projectRoots $s.projectDays | Out-Null }
   catch { [IO.File]::AppendAllText($LogPath, [string]::Format([cultureinfo]::InvariantCulture, "{0:yyyy-MM-dd HH:mm}  error  {1}  auto`r`n", (Get-Date), $_)) }
   return
 }
 
 if ($Gui) {
-  Add-Type -AssemblyName PresentationFramework, System.Drawing
+  Add-Type -AssemblyName PresentationFramework, System.Drawing, System.Windows.Forms   # Forms: the folder picker
   # A row of the cache table. Bound properties notify the window, so updating a row keeps its tick and expanded state.
   Add-Type -TypeDefinition @'
 using System.ComponentModel;
@@ -1043,6 +1404,46 @@ public class CacheRow : INotifyPropertyChanged {
                   </Grid>
                 </StackPanel>
               </ContentControl>
+              <ContentControl Style="{StaticResource Card}">
+                <StackPanel>
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <ContentControl Style="{StaticResource Tile}" Content="&#xE8B7;"/>
+                    <StackPanel Grid.Column="1" Margin="20,0,16,0" VerticalAlignment="Center">
+                      <TextBlock Text="Project folders" Style="{StaticResource H2}"/>
+                      <TextBlock Text="Clears build folders (node_modules, .next, __pycache__ and the like) in projects nobody touched for a while, and Claude Code worktrees that are merged, pushed and hold nothing else. Nothing happens until you add a folder. venvs, dist, build and out are never deleted." Style="{StaticResource Sub}"/>
+                    </StackPanel>
+                  </Grid>
+                  <Border Style="{StaticResource Table}" Margin="74,20,0,0" Padding="6">
+                    <StackPanel>
+                      <ListBox Name="ProjList" Background="Transparent" BorderThickness="0" MaxHeight="220" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemContainerStyle><Style TargetType="ListBoxItem">
+                          <Setter Property="Cursor" Value="Hand"/>
+                          <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
+                            <Border x:Name="b" Padding="10,7" CornerRadius="6" Background="Transparent"><ContentPresenter/></Border>
+                            <ControlTemplate.Triggers>
+                              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#F3F4F6"/></Trigger>
+                              <Trigger Property="IsSelected" Value="True"><Setter TargetName="b" Property="Background" Value="#E5E7EB"/></Trigger>
+                            </ControlTemplate.Triggers>
+                          </ControlTemplate></Setter.Value></Setter>
+                        </Style></ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding}" FontSize="13.5" TextTrimming="CharacterEllipsis"/></DataTemplate></ListBox.ItemTemplate>
+                      </ListBox>
+                      <TextBlock Name="ProjEmpty" Text="No project folders yet. Add the folder that holds your projects." Foreground="#6B7280" Margin="10,7"/>
+                    </StackPanel>
+                  </Border>
+                  <StackPanel Orientation="Horizontal" Margin="74,14,0,0">
+                    <Button Name="BtnProjAdd" Style="{StaticResource Btn}" Tag="&#xE710;" Content="Add folder" Margin="0"/>
+                    <Button Name="BtnProjRemove" Style="{StaticResource Btn}" Tag="&#xE738;" Content="Remove"/>
+                  </StackPanel>
+                  <Grid Margin="74,20,0,4">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="160"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <TextBlock Text="Untouched for" VerticalAlignment="Center" Foreground="#4B5563"/>
+                    <ComboBox Name="ProjDays" Grid.Column="1"/>
+                    <TextBlock Grid.Column="2" Text="Applies from the next scan." VerticalAlignment="Center" Foreground="#6B7280" Margin="16,0,0,0"/>
+                  </Grid>
+                </StackPanel>
+              </ContentControl>
             </StackPanel>
 
             <StackPanel Name="PageAbout" Visibility="Collapsed">
@@ -1056,7 +1457,7 @@ public class CacheRow : INotifyPropertyChanged {
                   <StackPanel Grid.Column="1" Margin="22,0,16,0" VerticalAlignment="Center">
                     <TextBlock Text="AI Cache Cleaner" Style="{StaticResource H2}" FontSize="20"/>
                     <TextBlock Name="AboutVersion" Style="{StaticResource Sub}"/>
-                    <TextBlock Text="Frees disk space taken by regenerable AI and developer caches: uv, npm, pnpm, pip, conda, Temp and Playwright." Style="{StaticResource Sub}"/>
+                    <TextBlock Text="Frees disk space taken by regenerable AI and developer caches: uv, npm, pnpm, pip, conda, Temp and Playwright, plus build folders and finished Claude Code worktrees in project folders you add." Style="{StaticResource Sub}"/>
                   </StackPanel>
                   <Button Name="BtnFolder" Grid.Column="2" Style="{StaticResource Btn}" Tag="&#xE8B7;" Content="Open install folder" VerticalAlignment="Center"/>
                 </Grid>
@@ -1117,7 +1518,7 @@ public class CacheRow : INotifyPropertyChanged {
   $st = @{ Ps = $null; Handle = $null; Clean = $false; Busy = $false; Cleared = 0; Error = $null; Loading = $false }
   # Letter badges in each tool's brand colour (letters only, no logos); Temp gets a document glyph.
   $badges = @{ uv = 'uv', '#6E40F0'; npm = 'npm', '#CB3837'; pnpm = 'pn', '#F69220'; pip = 'py', '#3776AB'; conda = 'C', '#43B02A'
-    temp = [string][char]0xE8A5, '#9CA3AF'; playwright = 'PW', '#2EAD33' }
+    temp = [string][char]0xE8A5, '#9CA3AF'; playwright = 'PW', '#2EAD33'; projects = 'PJ', '#0F766E'; worktrees = 'WT', '#D97757' }
   $dot = [char]0xB7
   $pages = @{
     NavHome     = 'PageHome', 'KEEP YOUR SYSTEM FAST', 'AI Cache Cleaner', 'Find and remove regenerable AI and developer caches to free up space. Tools rebuild anything they need on their own.'
@@ -1133,6 +1534,7 @@ public class CacheRow : INotifyPropertyChanged {
     'Skips anything in use: open files, running programs, and tools in the middle of an install.'
     'Never follows links: a junction or symlink is removed as a link, and its target is left alone.'
     'Keeps every Playwright browser build that an installed project still needs.'
+    'Project build folders and Claude Code worktrees are touched only in folders you add, and only once idle. A worktree goes only through git, when nothing in it exists nowhere else.'
     'Weekly auto-clean is optional and stays off until you turn it on.'
     'One plain PowerShell script you can read before you run it.')
   $ui.SchedDay.ItemsSource = @('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
@@ -1202,7 +1604,18 @@ public class CacheRow : INotifyPropertyChanged {
     $s = Get-Settings $SettingsPath
     $ui.TempDays.ItemsSource = @(@(1, 2, 3, 7, 14, 30, 90) + $s.tempDays | Sort-Object -Unique | ForEach-Object { if ($_ -eq 1) { '1 day' } else { "$_ days" } })
     $ui.TempDays.SelectedIndex = [array]::IndexOf(@($ui.TempDays.ItemsSource), $(if ($s.tempDays -eq 1) { '1 day' } else { "$($s.tempDays) days" }))
+    $ui.ProjList.ItemsSource = @($s.projectRoots)
+    $ui.ProjEmpty.Visibility = if ($s.projectRoots.Count) { 'Collapsed' } else { 'Visible' }
+    $ui.ProjList.Visibility = if ($s.projectRoots.Count) { 'Visible' } else { 'Collapsed' }
+    $ui.BtnProjRemove.IsEnabled = [bool]$s.projectRoots.Count
+    $ui.ProjDays.ItemsSource = @(@(7, 14, 30, 60, 90) + $s.projectDays | Sort-Object -Unique | ForEach-Object { "$_ days" })
+    $ui.ProjDays.SelectedItem = "$($s.projectDays) days"
     $st.Loading = $false
+  }
+  $saveProj = { param($roots)
+    $s = Get-Settings $SettingsPath; $s.projectRoots = @($roots)
+    try { Save-Settings $SettingsPath $s } catch { [void][Windows.MessageBox]::Show($w, "Couldn't save the settings:`n`n$_", $AppName) }
+    & $loadSched
   }
   $applySched = {
     if ($st.Loading) { return }
@@ -1235,10 +1648,10 @@ public class CacheRow : INotifyPropertyChanged {
     }
     # The work runs on a background runspace; it only talks to the window through $q, drained by the timer below.
     $st.Ps = [powershell]::Create($iss)
-    [void]$st.Ps.AddScript({ param($clean, $days, $skip, $log, $q)
-        try { Invoke-Cleaner $clean $days $skip $log 'manual' { $q.Enqueue($args[0]) } | Out-Null } catch { $q.Enqueue(@{ Error = "$_" }) }
+    [void]$st.Ps.AddScript({ param($clean, $days, $skip, $log, $q, $roots, $projDays)
+        try { Invoke-Cleaner $clean $days $skip $log 'manual' { $q.Enqueue($args[0]) } $roots $projDays | Out-Null } catch { $q.Enqueue(@{ Error = "$_" }) }
         $q.Enqueue(@{ End = $true })
-      }).AddArgument($clean).AddArgument($s.tempDays).AddArgument([string[]]$s.skip).AddArgument($LogPath).AddArgument($q)
+      }).AddArgument($clean).AddArgument($s.tempDays).AddArgument([string[]]$s.skip).AddArgument($LogPath).AddArgument($q).AddArgument([string[]]$s.projectRoots).AddArgument($s.projectDays)
     $st.Handle = $st.Ps.BeginInvoke()
   }
 
@@ -1284,9 +1697,15 @@ public class CacheRow : INotifyPropertyChanged {
           $lines = @()
           if ($x.Note) { $lines += "Note: $($x.Note)" }
           if ($x.Command) { $lines += "Cleaned by running: $($x.Command)" }
+          if ($x.Details.Count -and $x.Review.Count) { $lines += 'Cleaned by Clean now:' }
           $lines += @($x.Details | Select-Object -First 100 | ForEach-Object { '{0,10}  {1}' -f (Format-Size $_.Bytes), $_.Path })
           if ($x.Details.Count -gt 100) { $lines += '... and {0} more' -f ($x.Details.Count - 100) }
-          if (-not $x.Details.Count) { $lines += 'Nothing found.' }
+          if ($x.Review.Count) {
+            $lines += 'Not deleted, review by hand:'
+            $lines += @($x.Review | Select-Object -First 100 | ForEach-Object { '{0,10}  {1}  ({2})' -f (Format-Size $_.Bytes), $_.Path, $_.Reason })
+            if ($x.Review.Count -gt 100) { $lines += '... and {0} more' -f ($x.Review.Count - 100) }
+          }
+          if (-not $x.Details.Count -and -not $x.Review.Count) { $lines += 'Nothing found.' }
           $r.Details = $lines -join "`n"
         }
       }
@@ -1320,6 +1739,23 @@ public class CacheRow : INotifyPropertyChanged {
   $ui.TempDays.Add_SelectionChanged({
       if ($st.Loading -or -not $ui.TempDays.SelectedItem) { return }
       $s = Get-Settings $SettingsPath; $s.tempDays = [int]($ui.TempDays.SelectedItem -replace '\D'); try { Save-Settings $SettingsPath $s } catch {} })
+  $ui.ProjDays.Add_SelectionChanged({
+      if ($st.Loading -or -not $ui.ProjDays.SelectedItem) { return }
+      $s = Get-Settings $SettingsPath; $s.projectDays = [int]($ui.ProjDays.SelectedItem -replace '\D'); try { Save-Settings $SettingsPath $s } catch {} })
+  $ui.BtnProjAdd.Add_Click({
+      $d = New-Object Windows.Forms.FolderBrowserDialog
+      $d.Description = 'Choose a folder that holds your projects'; $d.ShowNewFolderButton = $false
+      if ($d.ShowDialog() -ne 'OK') { return }
+      $ok = @(Get-ProjectRoots @($d.SelectedPath))
+      if (-not $ok) {
+        [void][Windows.MessageBox]::Show($w, "This folder can't be used:`n$($d.SelectedPath)`n`nPick a folder that holds your projects. A drive root, your user folder, AppData, Windows and Program Files are not allowed.", $AppName)
+        return
+      }
+      & $saveProj (@((Get-Settings $SettingsPath).projectRoots) + $ok) })
+  $ui.BtnProjRemove.Add_Click({
+      $sel = $ui.ProjList.SelectedItem
+      if (-not $sel) { [void][Windows.MessageBox]::Show($w, 'Select a folder in the list first.', $AppName); return }
+      & $saveProj @((Get-Settings $SettingsPath).projectRoots | Where-Object { $_ -ne $sel }) })
   $w.Add_Loaded({ & $show 'NavHome'; & $refresh; & $loadSched; $timer.Start(); & $start $false })   # scan right away so the window opens with real numbers
   $w.Add_Closed({ $timer.Stop(); if ($st.Ps) { [void]$st.Ps.BeginStop($null, $null) } })
   [void]$w.ShowDialog()
@@ -1328,9 +1764,22 @@ public class CacheRow : INotifyPropertyChanged {
 
 $s = Get-Settings $SettingsPath
 $days = if ($TempDays) { $TempDays } else { $s.tempDays }
+$roots = $s.projectRoots
+if ($PSBoundParameters.ContainsKey('ProjectRoots')) {   # this run only; relative paths are from the current folder
+  $given = @($ProjectRoots | Where-Object { $_ } | ForEach-Object { if ([IO.Path]::IsPathRooted($_)) { $_ } else { Join-Path (Get-Location).ProviderPath $_ } })
+  $roots = @(Get-ProjectRoots $given)
+  $dropped = @($given | Where-Object { $g = $_; -not ($roots | Where-Object { try { [IO.Path]::GetFullPath($g).TrimEnd('\') -eq $_ } catch { $false } }) })
+  if ($dropped) { "Ignored (missing, a drive root, your user folder, AppData, Windows or Program Files): $($dropped -join ', ')" }
+}
 $print = if ($Clean) { { if ($args[0].Log) { Write-Host $args[0].Log } } } else { {} }
-$rows = @(Invoke-Cleaner $Clean $days $s.skip $LogPath 'manual' $print)
+$rows = @(Invoke-Cleaner $Clean $days $s.skip $LogPath 'manual' $print $roots $s.projectDays)
 $rows | Format-Table Target, Status, Items, SizeGB, FreedGB -AutoSize | Out-String -Width 200
+foreach ($r in $rows | Where-Object { $_.Key -in 'projects', 'worktrees' -and ($_.Details.Count -or $_.Review.Count) }) {
+  $r.Target
+  if (-not $Clean -and $r.Details.Count) { '  Would be deleted by -Clean:'; $r.Details | ForEach-Object { '  {0,10}  {1}' -f (Format-Size $_.Bytes), $_.Path } }
+  if ($r.Review.Count) { '  Review only, never deleted:'; $r.Review | ForEach-Object { '  {0,10}  {1}  ({2})' -f (Format-Size $_.Bytes), $_.Path, $_.Reason } }
+  ''
+}
 if ($Clean) { 'Freed {0:N2} GB' -f ($rows | Measure-Object FreedGB -Sum).Sum; return }
 'Dry run: {0:N2} GB can be freed. Re-run with -Clean to free it.' -f ($rows | Where-Object { $s.skip -notcontains $_.Key } | Measure-Object SizeGB -Sum).Sum
 if ($s.skip) { 'Unticked in the app, so -Clean leaves these alone: ' + ($s.skip -join ', ') }

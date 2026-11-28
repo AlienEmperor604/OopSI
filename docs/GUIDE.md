@@ -8,17 +8,18 @@ A step-by-step walkthrough: installing, reading the scan, cleaning, scheduling, 
 - [4. Clean](#4-clean)
 - [5. Scan history](#5-scan-history)
 - [6. Settings: weekly auto-clean and Temp age](#6-settings-weekly-auto-clean-and-temp-age)
-- [7. Command line](#7-command-line)
-- [8. Where things live](#8-where-things-live)
-- [9. Troubleshooting](#9-troubleshooting)
-- [10. Uninstall](#10-uninstall)
+- [7. Project folders: old build folders and finished worktrees](#7-project-folders-old-build-folders-and-finished-worktrees)
+- [8. Command line](#8-command-line)
+- [9. Where things live](#9-where-things-live)
+- [10. Troubleshooting](#10-troubleshooting)
+- [11. Uninstall](#11-uninstall)
 
 ## 1. Install
 
 You need Windows 10 or 11. Windows PowerShell 5.1 and .NET Framework 4.x are already part of Windows. You don't need admin rights or an internet connection.
 
 **From the release zip**
-1. Download `ai-cache-cleaner-v2.0.3.zip` from the [Releases page](https://github.com/AlienEmperor604/OopSI/releases/latest).
+1. Download `ai-cache-cleaner-v2.1.0.zip` from the [Releases page](https://github.com/AlienEmperor604/OopSI/releases/latest).
 2. Right-click the zip, choose **Extract All**, and open the extracted `ai-cache-cleaner` folder.
 3. Double-click **install.cmd**.
 
@@ -63,7 +64,7 @@ The **Detected Cache & Temporary Files** table has one row per cache:
 |---|---|
 | Tick box | Ticked caches get cleaned. Untick one to leave it alone; the app remembers your choice, and so does the weekly auto-clean. The box in the header ticks or unticks all of them. |
 | Badge and name | Which tool the cache belongs to. |
-| Status | Waiting, Scanning, Found, Nothing found, Cleaning, Cleaned, Skipped (unticked or tool not installed) or In use. |
+| Status | Waiting, Scanning, Found, Nothing found, Review only, Cleaning, Cleaned, Skipped (unticked or tool not installed) or In use. |
 | Items | How many folders or files will be removed. A dash means the tool's own clean command does the work (npm, pnpm, pip, conda). |
 | Size / Freed | How big it is now, and how much the last clean freed. |
 | Chevron | Expands the row to list the items behind it (up to 100, largest first) or the command that cleans it. |
@@ -76,7 +77,7 @@ Click **Clean now** (top right, or in the banner) and confirm. For each ticked c
 
 1. scans again, so it acts on the current state
 2. skips the cache if its tool is installing something right now
-3. for folders it deletes itself (uv, Temp, Playwright): checks that no program runs from the folder and no file inside is open, renames it to `<name>.aicc-del`, then deletes it. Anything still left is retried on the next run.
+3. for folders it deletes itself (uv, Temp, Playwright, project build folders): checks that no program runs from the folder and no file inside is open, renames it to `<name>.aicc-del`, then deletes it. Anything still left is retried on the next run.
 4. for npm, pnpm, pip and conda: runs the tool's own clean command
 
 The row turns green when it's cleaned, and the **Cleared Items / Activity** card shows the latest item. Anything in use is skipped, not forced.
@@ -106,7 +107,36 @@ Turning the switch off deletes the task. The sidebar card shows the current stat
 
 **Temp files older than** sets how old a Temp item must be before it's cleaned (default 7 days, like Windows Disk Cleanup).
 
-## 7. Command line
+**Project folders** is covered in the next section.
+
+## 7. Project folders: old build folders and finished worktrees
+
+This part is optional and off by default. The two rows **Build folders in inactive projects** and **Finished Claude Code worktrees** do nothing until you add a folder here.
+
+1. In **Settings > Project folders**, click **Add folder** and pick the folder that holds your projects (for example `C:\Users\you\projects` or `D:\code`). Add as many as you like; **Remove** takes one off the list.
+2. Pick **Untouched for** (7, 14, 30, 60 or 90 days; default 30).
+3. Go back to Home. The two rows now show what was found; the chevron lists each folder, and items marked for review only with their reason.
+
+Drive roots, your profile folder itself, AppData, Windows, Program Files and ProgramData are refused, because installed apps keep folders like `node_modules` there that must stay.
+
+**Build folders in inactive projects.** A project is a folder with `package.json`, `pyproject.toml`, `requirements.txt`, a `.uproject` file or `.git`, up to 4 levels down; apps nested inside a project count as part of it. A project is inactive when, for the chosen number of days, no file in it was written or created, git has no new commit, and no running program uses the folder. In inactive projects only these are deleted:
+- `node_modules`, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.angular`
+- `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`
+- `Intermediate` and `DerivedDataCache`, only next to an Unreal `.uproject`
+
+Run `npm install` (or your project's usual setup) to get them back. Virtual environments (`.venv`, `venv`) are listed for review only, and `dist`, `build` and `out` are never touched. The row is skipped while npm, pnpm or pip is installing.
+
+**Finished Claude Code worktrees.** Claude Code keeps each worktree session in `<project>\.claude\worktrees\<name>`, a full copy of your project. An inactive worktree is removed with `git worktree remove` (never forced) only when all of these hold:
+- git is installed and the worktree is registered with it, not locked
+- it has no uncommitted changes or untracked files
+- ignored files are only caches (like `node_modules`)
+- its branch is pushed to a remote
+
+Everything else stays and is listed for review only, with the reason: for example uncommitted changes, an unpushed branch, a `.env.local` file, or a folder git doesn't know.
+
+To see what would go before adding a folder, run a dry run over it from the command line (next section): `-ProjectRoots "D:\code"`.
+
+## 8. Command line
 
 Use the full path to Windows PowerShell so a file planted in the current folder can't run instead:
 
@@ -116,6 +146,7 @@ $t  = "$env:USERPROFILE\.ai-cache-cleaner\ai-cache-cleaner.ps1"
 
 & $ps -NoProfile -ExecutionPolicy Bypass -File $t              # dry run: table of what can be freed + models to review
 & $ps -NoProfile -ExecutionPolicy Bypass -File $t -TempDays 3  # dry run with a different Temp age
+& $ps -NoProfile -ExecutionPolicy Bypass -File $t -ProjectRoots "D:\code", "E:\games"   # dry run over these project folders (this run only, overrides Settings)
 & $ps -NoProfile -ExecutionPolicy Bypass -File $t -Clean       # clean now, printing each removed item
 & $ps -NoProfile -ExecutionPolicy Bypass -File $t -Gui         # open the app
 & $ps -NoProfile -ExecutionPolicy Bypass -File $t -Schedule -Day Saturday -Hour 9   # weekly auto-clean on
@@ -124,20 +155,20 @@ $t  = "$env:USERPROFILE\.ai-cache-cleaner\ai-cache-cleaner.ps1"
 & $ps -NoProfile -ExecutionPolicy Bypass -File $t -Uninstall   # remove everything
 ```
 
-The dry run ends with a **review by hand** list: the biggest models (Hugging Face, LM Studio, Ollama, ComfyUI, torch) and environments on your machine. The tool never deletes those; the list is there so you can decide.
+The dry run ends with a **review by hand** list: the biggest models (Hugging Face, LM Studio, Ollama, ComfyUI, torch) and environments on your machine. The tool never deletes those; the list is there so you can decide. With project folders, the two project rows also print a **Would be deleted by -Clean** list and a **Review only, never deleted** list with the reason for each item.
 
-## 8. Where things live
+## 9. Where things live
 
 | Path | What |
 |---|---|
 | `%USERPROFILE%\.ai-cache-cleaner\ai-cache-cleaner.ps1` | the tool |
 | `%USERPROFILE%\.ai-cache-cleaner\oopSI - AI Cache Cleaner.exe` | launcher compiled at install |
-| `%USERPROFILE%\.ai-cache-cleaner\settings.json` | your ticks and Temp age: `{ "skip": [...], "tempDays": 7 }` |
+| `%USERPROFILE%\.ai-cache-cleaner\settings.json` | your ticks, Temp age, project folders and project age: `{ "skip": [...], "tempDays": 7, "projectRoots": [...], "projectDays": 30 }` |
 | `%USERPROFILE%\.ai-cache-cleaner\clean.log` | one line per cleanup |
 | Desktop `oopSI - AI Cache Cleaner.lnk` | shortcut |
 | Task Scheduler `AI Cache Cleaner` | only if you turned on weekly auto-clean |
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 **"Windows protected your PC" when running install.cmd**
 Files downloaded from the internet are marked by Windows. Click **More info**, then **Run anyway**, or unblock the extracted folder in PowerShell: `Get-ChildItem -Path .\ai-cache-cleaner -Recurse | Unblock-File`.
@@ -157,7 +188,7 @@ It only runs while you're logged on. Check **Last auto-clean** in Settings and `
 **Running inside a packaged AI desktop app**
 If an agent installed the tool from inside a Microsoft Store style app, open a normal terminal and check that `%USERPROFILE%\.ai-cache-cleaner\oopSI - AI Cache Cleaner.exe` exists.
 
-## 10. Uninstall
+## 11. Uninstall
 
 ```powershell
 & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.ai-cache-cleaner\ai-cache-cleaner.ps1" -Uninstall

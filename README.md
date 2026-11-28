@@ -6,6 +6,7 @@
 
 <p align="center">
   <b>Clean Windows AI leftovers safely.</b> Free gigabytes of disk space from uv / uvx, npm, pnpm, pip, conda, Temp and old Playwright browsers.<br>
+  Optionally clears build folders like `node_modules` from idle projects and removes finished Claude Code worktrees.<br>
   Offline, no admin rights, open source. Built for people who use Claude Code, Cursor, Codex, Windsurf, MCP servers and other AI dev tools.
 </p>
 
@@ -31,8 +32,9 @@ AI coding tools and MCP servers quietly leave regenerable caches behind:
 - **npm, pnpm, pip, conda**: package caches from every `npx` MCP server, agent tool install and notebook setup.
 - **Playwright**: each Playwright version downloads its own Chromium, Firefox and WebKit builds (0.5 GB or more per version), and old builds are never removed.
 - **Temp**: installers and tools leave files in `%TEMP%` that Windows never clears.
+- **Old projects**: every project an agent scaffolds keeps its `node_modules`, `.next`, `__pycache__` and other build folders long after you stop working on it, and Claude Code leaves a full checkout behind for every worktree session in `.claude\worktrees`.
 
-AI Cache Cleaner finds these, shows exactly what can go, and removes only what the tools rebuild on their own. It never touches your models, your projects or anything in use.
+AI Cache Cleaner finds these, shows exactly what can go, and removes only what the tools rebuild on their own. It never touches your models, your source code or anything in use.
 
 ## Features
 
@@ -40,6 +42,7 @@ AI Cache Cleaner finds these, shows exactly what can go, and removes only what t
 - **Shows what it found before it deletes**: size and item count per cache, plus the item list behind each row.
 - **Tick what to clean**: untick any cache to leave it alone. Your choice is remembered.
 - **Safe by design**: skips files and programs in use, never follows junctions or symlinks, keeps every Playwright build an installed project still needs. Details in [Safety & security](#safety--security).
+- **Optional project folders**: point it at the folders where you keep your code and it also clears rebuildable build folders in projects you haven't touched for a while, and removes finished Claude Code worktrees. Off until you add a folder.
 - **Optional weekly auto-clean**, off by default and turned on with one switch in Settings.
 - **History**: every cleanup is logged, with the space freed and the number of items.
 - **No install footprint**: one readable PowerShell script plus a tiny launcher it compiles on your machine. No admin rights, no service, no network.
@@ -49,7 +52,7 @@ AI Cache Cleaner finds these, shows exactly what can go, and removes only what t
 
 **Option 1: download** (no git needed)
 
-1. Download `ai-cache-cleaner-v2.0.3.zip` from the [latest release](https://github.com/AlienEmperor604/OopSI/releases/latest) and extract it.
+1. Download `ai-cache-cleaner-v2.1.0.zip` from the [latest release](https://github.com/AlienEmperor604/OopSI/releases/latest) and extract it.
 2. Double-click **install.cmd**.
 3. AI Cache Cleaner opens and scans. Nothing is deleted until you click **Clean now**.
 
@@ -80,7 +83,7 @@ The full walkthrough, with every screen explained, is in the **[How-to guide](do
 |---|---|
 | <img src="docs/screenshots/detected-caches.png" alt="Detected cache and temporary files table: uv, npm, pnpm, pip, conda, Temp and Playwright with sizes" width="420"> | <img src="docs/screenshots/scan-history.png" alt="Scan history page listing items cleared this session and past cleanups" width="420"> |
 | **Settings** | **About** |
-| <img src="docs/screenshots/settings.png" alt="Settings page with the optional weekly auto-clean switch, day, time and Temp file age" width="420"> | <img src="docs/screenshots/about.png" alt="About page with the safety and security guarantees" width="420"> |
+| <img src="docs/screenshots/settings.png" alt="Settings page with the optional weekly auto-clean switch, day, time, Temp file age and the Project folders card" width="420"> | <img src="docs/screenshots/about.png" alt="About page with the safety and security guarantees" width="420"> |
 
 ## What it cleans
 
@@ -93,15 +96,22 @@ The full walkthrough, with every screen explained, is in the **[How-to guide](do
 | **conda package cache** | `%USERPROFILE%\.conda\pkgs` | `conda clean --tarballs --index-cache --logfiles -y` (downloaded archives only; installed packages stay) |
 | **Temp files** | `%TEMP%` | Files and folders untouched for 7+ days (you can change the age), the same rule Windows Disk Cleanup uses. |
 | **Unused Playwright browsers** | `%LOCALAPPDATA%\ms-playwright` | Reads every Playwright install registered in `.links` and keeps every browser build those installs need. Only builds that no installed project uses are removed. |
+| **Build folders in inactive projects** (opt-in) | Projects (a folder with `package.json`, `pyproject.toml`, `requirements.txt`, a `.uproject` or `.git`) up to 4 levels inside the project folders you add in Settings | Only in projects with no file written or created, no git commit and no running program in that folder for 30 days (you can change the age in Settings). Deletes `node_modules`, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.angular`, `__pycache__`, `.pytest_cache`, `.mypy_cache` and `.ruff_cache`, plus Unreal `Intermediate` and `DerivedDataCache` only next to a `.uproject`. Your package manager or build tool recreates them. |
+| **Finished Claude Code worktrees** (opt-in) | `.claude\worktrees\*` inside the project folders you add | Idle by the same rule, and removed only with `git worktree remove` (never forced) when the worktree is registered with git, not locked, has no changes or untracked files, holds nothing ignored but caches, and its branch is pushed. Anything else is listed for review only. |
 
 Each tool is skipped while it's installing something (for example during `npm install` or `playwright install`).
+
+The two project targets do nothing until you add at least one project folder in **Settings > Project folders**. Links, the inside of `node_modules` and hidden folders (other than `.claude\worktrees`) are never searched.
 
 ## What it never deletes
 
 - AI models: Hugging Face, LM Studio, Ollama, ComfyUI, PyTorch hub
 - virtual environments (venvs) and conda environments
 - Python, Node or any other installed runtime
-- your projects, documents and other files
+- your projects, documents and other files (in project folders it removes only the build folders listed above)
+- virtual environments inside projects (`.venv`, `venv`): the dry run and the row details list them for review only
+- `dist`, `build` and `out` folders, which can be real output
+- Claude Code worktrees that have uncommitted changes, untracked files, unpushed commits, ignored files such as `.env` or `.env.local`, or that are locked or not registered with git: these are listed for review only
 
 Running the tool from the command line with no options (a dry run) also lists the biggest models and environments on your machine, so you can decide about those yourself.
 
@@ -113,6 +123,7 @@ Running the tool from the command line with no options (a dry run) also lists th
 - **Skips anything in use.** Open files, programs running from a cache folder (for example an MCP server running from a uv environment), and tools in the middle of an install.
 - **Never follows links.** A junction or symlink inside a cache is removed as a link; its target is left alone.
 - **Keeps the Playwright builds your projects need**, and deletes nothing at all if it can't read every Playwright registration.
+- **Project folders are off until you add one.** Then only build folders in projects that show no activity (no file written, no git commit, no running program in the folder) for the age you chose are removed, and worktrees go only through `git worktree remove`, never forced. Drive roots, your profile folder itself, AppData, Windows, Program Files and ProgramData are refused as project folders.
 - **Weekly auto-clean is optional** and off until you turn it on. It runs as you with limited rights, only while you're logged on.
 - **One plain PowerShell script** you can read before you run it. The launcher exe is compiled on your machine from source inside that script. Its built-in self-test (`-Test`) checks all of the above in a throwaway folder.
 
@@ -124,6 +135,7 @@ Found a problem? See [SECURITY.md](SECURITY.md).
 $t = "$env:USERPROFILE\.ai-cache-cleaner\ai-cache-cleaner.ps1"
 $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 & $ps -NoProfile -ExecutionPolicy Bypass -File $t                        # dry run: what can be freed, deletes nothing
+& $ps -NoProfile -ExecutionPolicy Bypass -File $t -ProjectRoots "D:\code"   # dry run over these project folders (this run only, overrides Settings)
 & $ps -NoProfile -ExecutionPolicy Bypass -File $t -Clean                 # clean now (skips caches you unticked)
 & $ps -NoProfile -ExecutionPolicy Bypass -File $t -Gui                   # open the app
 & $ps -NoProfile -ExecutionPolicy Bypass -File $t -Schedule -Day Sunday -Hour 13   # weekly auto-clean on
@@ -132,7 +144,7 @@ $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 & $ps -NoProfile -ExecutionPolicy Bypass -File $t -Uninstall             # remove everything
 ```
 
-Every cleanup is logged to `%USERPROFILE%\.ai-cache-cleaner\clean.log`. Your ticks and Temp age live in `settings.json` next to it.
+Every cleanup is logged to `%USERPROFILE%\.ai-cache-cleaner\clean.log`. Your ticks, Temp age, project folders and project age live in `settings.json` next to it: `{ "skip": [...], "tempDays": 7, "projectRoots": [...], "projectDays": 30 }`.
 
 ## FAQ
 
@@ -156,6 +168,9 @@ No and no. It runs as your user and works fully offline.
 
 **How much space will I get back?**
 It depends on how much you use AI and dev tools. The scan shows the exact number before anything is deleted. On the machine in the screenshots it found 28.95 GB.
+
+**Can it delete node_modules in old projects?**
+Yes, if you ask it to. Add the folders where you keep your code (for example `C:\Users\you\projects` or `D:\code`) in **Settings > Project folders**. It then clears `node_modules`, `.next`, `__pycache__` and similar build folders only in projects untouched for 30 days or more, and removes Claude Code worktrees that are clean and pushed. Your source code, venvs and `dist` / `build` / `out` folders stay. Try it first with a dry run: `-ProjectRoots "D:\code"`.
 
 **Can I schedule it?**
 Yes. Turn on weekly auto-clean in Settings and pick a day and hour. It's off by default.
@@ -181,4 +196,4 @@ Never test `-Clean` on a machine whose caches you care about without a dry run f
 
 [MIT](LICENSE). The bundled Lato font (Google Fonts) is licensed under the SIL Open Font License ([fonts/OFL.txt](fonts/OFL.txt)).
 
-<sub>Keywords: clean Windows AI leftovers, AI cache cleaner, free up disk space Windows 11, clear uv cache, uvx cache, MCP server cache, npm cache clean, pnpm store prune, pip cache purge, conda clean, delete old Playwright browsers, ms-playwright folder, Temp files cleanup, Claude Code, Cursor, Codex, Windsurf, developer disk cleanup.</sub>
+<sub>Keywords: clean Windows AI leftovers, AI cache cleaner, free up disk space Windows 11, clear uv cache, uvx cache, MCP server cache, npm cache clean, pnpm store prune, pip cache purge, conda clean, delete old Playwright browsers, ms-playwright folder, Temp files cleanup, node_modules cleanup, delete node_modules old projects, .next cache, __pycache__, Claude Code worktrees, git worktree cleanup, Claude Code, Cursor, Codex, Windsurf, developer disk cleanup.</sub>
